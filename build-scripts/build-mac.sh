@@ -12,6 +12,7 @@
 # - Packages (build-scripts/package-mac.py):
 #     <build>/package-macos-<arch>       full, self-contained runtime (local testing)
 #     <build>/package-macos-<arch>-slim  only the files published to topaz-conan (mpv_dll)
+#     <build>/package-macos-<arch>-player  bin/mpv for tval, without FFmpeg (+ .zip)
 # - The package is checked by validate-lgpl-mac.sh; the script fails if it is not LGPL.
 set -euo pipefail
 
@@ -164,8 +165,13 @@ fi
 python3 build-scripts/package-mac.py package "${BUILD_DIR}" "${CONAN_ABS}" "${PACKAGE_DIR}"
 echo "Success: macOS package directory: ${PACKAGE_DIR}"
 
-# 7. LGPL validation (fails the build)
-build-scripts/validate-lgpl-mac.sh "${BUILD_DIR}" "${PACKAGE_DIR}"
+# 7. the mpv player for tval (no FFmpeg: it uses the Topaz Video install's), then LGPL
+#    validation of both packages (fails the build)
+python3 build-scripts/package-mac.py player "${PACKAGE_DIR}" "${PACKAGE_DIR}-player"
+build-scripts/validate-lgpl-mac.sh "${BUILD_DIR}" "${PACKAGE_DIR}" "${PACKAGE_DIR}-player"
+(cd "${PACKAGE_DIR}-player" && rm -f "../$(basename "${PACKAGE_DIR}")-player.zip" &&
+    ditto -c -k --sequesterRsrc . "../$(basename "${PACKAGE_DIR}")-player.zip")
+echo "Success: macOS player package: ${PACKAGE_DIR}-player(.zip)"
 
 python3 build-scripts/package-mac.py slim "${PACKAGE_DIR}" "${PACKAGE_DIR}-slim"
 echo "Success: macOS slim package directory: ${PACKAGE_DIR}-slim"

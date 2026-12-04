@@ -13,10 +13,16 @@
       Only what mpv_dll publishes: libmpv, libass, libplacebo, headers, licenses.
       FFmpeg, freetype, harfbuzz and fribidi are requirements of the
       mpv_dll recipe and come from their own topaz-conan packages.
+
+  package-mac.py player <package dir> <player dir>
+      The mpv player for tval: bin/mpv and the libraries it needs except FFmpeg, taken
+      unchanged from the LGPL-validated full package. FFmpeg comes from the Topaz Video
+      install at run time; player.json names the FFmpeg libraries the player expects.
 """
 from __future__ import annotations
 
 import glob
+import json
 import os
 import re
 import shutil
@@ -223,6 +229,47 @@ def slim(full: Path, out: Path) -> None:
         shutil.copytree(full / "licenses" / n, out / "licenses" / n)
 
 
+FFMPEG_LIB = re.compile(r"lib(avcodec|avdevice|avfilter|avformat|avutil|swresample|swscale)\.\d+\.dylib$")
+
+
+def player(full: Path, out: Path) -> None:
+    """bin/mpv plus its non-FFmpeg dependencies (FFmpeg's own runtime is left out with it)."""
+    full, out = full.resolve(), out.resolve()
+    shutil.rmtree(out, ignore_errors=True)
+    for d in ("bin", "lib"):
+        (out / d).mkdir(parents=True)
+    shutil.copy2(full / "bin" / "mpv", out / "bin" / "mpv")
+    ffmpeg, work, seen = set(), [full / "bin" / "mpv"], set()
+    while work:
+        f = work.pop()
+        for dep in deps_of(f):
+            name = Path(dep).name
+            if dep.startswith(SYSTEM_PREFIXES) or name == f.name or name in seen:
+                continue
+            if FFMPEG_LIB.match(name):
+                ffmpeg.add(name)
+                continue
+            src = full / "lib" / name
+            if not src.is_file():
+                sys.exit(f"error: {f.name} needs {dep}, not in {full / 'lib'}")
+            seen.add(name)
+            shutil.copy2(src, out / "lib" / name)
+            work.append(src)
+    for name in seen:  # the unversioned symlinks, as in the full package
+        for link in (full / "lib").glob("*.dylib"):
+            if link.is_symlink() and os.readlink(link) == name:
+                (out / "lib" / link.name).symlink_to(name)
+    for f in ("LICENSE.LGPL", "Copyright"):
+        shutil.copy2(full / f, out)
+    # every library left in the full package's licenses/ is one the player keeps (FFmpeg's are its own)
+    shutil.copytree(full / "licenses", out / "licenses")
+    version = run(str(full / "bin" / "mpv"), "--no-config", "--version").splitlines()[0].split()[1]
+    (out / "player.json").write_text(json.dumps(
+        {"mpv": version, "license": "LGPL-2.1-or-later", "ffmpeg": "external", "ffmpeg_libs": sorted(ffmpeg)},
+        indent=2) + "\n")
+    print(f"player: bin/mpv + {sorted(seen)}; FFmpeg from the host: {sorted(ffmpeg)}")
+
+
 if __name__ == "__main__":
     cmd, *args = sys.argv[1:]
     if cmd == "stage-ffmpeg":
@@ -231,5 +278,7 @@ if __name__ == "__main__":
         package(*map(Path, args))
     elif cmd == "slim":
         slim(*map(Path, args))
+    elif cmd == "player":
+        player(*map(Path, args))
     else:
         sys.exit(__doc__)

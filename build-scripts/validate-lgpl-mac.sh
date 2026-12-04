@@ -3,12 +3,16 @@
 # GPL/nonfree parts, no GPL-only libraries shipped, every LGPL dependency linked
 # dynamically, and nothing picked up from MacPorts/Homebrew.
 #
-# Usage: build-scripts/validate-lgpl-mac.sh [build dir] [full package dir]
+# With a player package (package-mac.py player), also checks that it is a subset of the full
+# package, unchanged, with no FFmpeg and nothing but system or package-relative dependencies.
+#
+# Usage: build-scripts/validate-lgpl-mac.sh [build dir] [full package dir] [player package dir]
 # Exits non-zero if any check fails.
 set -uo pipefail
 
 BUILD_DIR="${1:-build-mac}"
 PKG="${2:-${BUILD_DIR}/package-macos-armv8}"
+PLAYER="${3:-}"
 FAILURES=0
 
 pass() { echo "  [PASS] $1"; }
@@ -108,6 +112,23 @@ check '! grep -E "^[[:space:]]*(ARGS|LINK_ARGS|LINK_PATH)[[:space:]]*=" "${BUILD
 echo "== 7. architecture / deployment target"
 MINOS="$(otool -l "${MPV_LIB}" | awk '/LC_BUILD_VERSION/{f=1} f&&/minos/{print $2; exit}')"
 check '[[ "${MINOS}" == "11.0" ]]' "libmpv minos is 11.0 (${MINOS})"
+
+if [[ -n "${PLAYER}" ]]; then
+    echo "== 8. player package (${PLAYER})"
+    CHANGED=""
+    for f in "${PLAYER}"/bin/mpv "${PLAYER}"/lib/*.dylib; do
+        [[ -L "$f" ]] && continue
+        cmp -s "$f" "${PKG}/${f#"${PLAYER}"/}" || CHANGED="${CHANGED} ${f#"${PLAYER}"/}"
+    done
+    check '[[ -z "${CHANGED}" ]]' "every binary is the validated full package's, unchanged (${CHANGED})"
+    FF_IN="$(ls "${PLAYER}"/lib | grep -E '^lib(av|sw|postproc)' | tr '\n' ' ')"
+    check '[[ -z "${FF_IN}" ]]' "no FFmpeg libraries (${FF_IN})"
+    check '[[ -f "${PLAYER}/LICENSE.LGPL" && -f "${PLAYER}/Copyright" && -f "${PLAYER}/player.json" ]]' "LICENSE.LGPL, Copyright and player.json"
+    for l in libass libplacebo; do
+        check '[[ -f "${PLAYER}/licenses/${l}.txt" ]]' "licenses/${l}.txt"
+    done
+    check 'grep -qF -- "-Dgpl=false" <<<"$(strs "${PLAYER}/bin/mpv")"' "bin/mpv configuration contains -Dgpl=false"
+fi
 
 echo
 if [[ ${FAILURES} -gt 0 ]]; then

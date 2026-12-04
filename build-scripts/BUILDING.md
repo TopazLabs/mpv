@@ -12,13 +12,14 @@ below. Read the section for your platform top to bottom before building.
 | Conan install | done by the script, `--build=never`, pinned by videoenhanceai's lockfile | done by the script, same |
 | Build dir | `build-win/` | `build-mac/` (`build-mac-x86_64/` for Intel) |
 | Package to publish | `build-win/package-windows-x86_64-slim` | `build-mac/package-macos-armv8-slim` (`build-mac-x86_64/package-macos-x86_64-slim`) |
-| `mpv_dll` version | `0.41.0-20260923-1` | `0.41.0-20260923-1` |
+| `mpv_dll` version | `0.41.0-20260923-1` (`+1` not yet published) | `0.41.0-20260923+1` (topaz-ffmpeg `8.1.0.18`) |
 | LGPL check | `build-scripts/validate-lgpl.ps1`, runs automatically | `build-scripts/validate-lgpl-mac.sh`, runs automatically |
 
 Shared by both platforms: `build-scripts/conanfile.py` (platform-only parts are inside
 `if self.settings.os == ...`), `meson.build` / `meson.options`, and the topaz-ffmpeg
 package from topaz-conan. Publishing goes through
-`topaz-conan-dev/prebuilt/mpv_dll/<version>/<platform folder>`.
+`topaz-conan-dev/prebuilt/mpv_dll/<version>/<platform folder>`; see "Publishing mpv_dll (both
+platforms)" below.
 
 ## LGPL (both platforms)
 
@@ -30,6 +31,70 @@ Builds must stay LGPL. Never turn GPL on as a side effect of a build change.
 - LGPL libraries must be linked dynamically: FFmpeg, libplacebo, fribidi, libiconv.
 - A correct build prints `-Dgpl=false` in `Configuration:` of `mpv -v`, and `gpl` is **not** in
   `List of enabled features:` (mpv lists `gpl` there only when it is enabled).
+
+## Which FFmpeg a build uses (both platforms)
+
+`build-scripts/conanfile.py` asks for `topaz-ffmpeg/[~8.1.0.0]`, but both build scripts run
+`conan install` with videoenhanceai's lockfile (`--lockfile ... --lockfile-partial`), so the
+lockfile's pin wins, not the newest version on the remote. Check the pin before a release:
+
+```bash
+grep -o 'topaz-ffmpeg/[^"]*' ../videoenhanceai/deploy/lockfiles/conanlock_{mac_armv8,mac_x86_64,win2022}
+conan list "topaz-ffmpeg/8.1.*" -r topaz-conan
+```
+
+To build against a newer topaz-ffmpeg, move the app's lockfile first (or pass `-AppLockfile` /
+`--app-lockfile`). The `conan install` output names the ref the build used
+(`topaz-ffmpeg/<version>#<revision>`).
+
+## Publishing mpv_dll (both platforms)
+
+One `mpv_dll/<version>` is **one recipe revision** with three packages: Macos armv8, Macos
+x86_64, Windows x86_64. They are published from two machines, so both must export the same
+recipe revision.
+
+Layout in topaz-conan-dev:
+
+```
+prebuilt/mpv_dll/<version>/
+  conanfile.py           # the recipe; byte-copy it from the previous version unless it changes
+  macos_armv8/           # <- build-mac/package-macos-armv8-slim/*          (staged on the Mac)
+  macos_x86_64/          # <- build-mac-x86_64/package-macos-x86_64-slim/*  (staged on the Mac)
+  windows_x86_64_2022/   # <- build-win/package-windows-x86_64-slim/*       (staged on Windows)
+```
+
+```bash
+bash run_publish_prebuilt.sh -u "" -c "" -r topaz-conan -n mpv_dll -v <version>   # macOS / Git Bash
+run_publish_prebuilt.cmd -u "" -c "" -r topaz-conan -n mpv_dll -v <version>      # Windows cmd
+conan list "mpv_dll/<version>#*:*" -r topaz-conan     # exactly one recipe revision
+```
+
+- Copy with `cp -a` (macOS) so the `libmpv.dylib -> libmpv.2.dylib` symlinks survive. Stage only
+  what you built: never copy the previous version's other-platform folder into a new version.
+- Each folder is exported with `_util/conan/profile_<folder name>`. If that profile does not
+  exist, the script prints `invalid conan profile name`, **skips the folder silently**, and
+  uploads the rest. `profile_macos_x86_64` was removed from topaz-conan-dev in Oct 2026; if it is
+  missing, create it as a copy of `profile_macos14.0` (the x86_64 profile).
+- For `macos_*` the script passes `user.path:folder_dir=False` and the recipe falls back to
+  `<os>_<arch>`, so the Mac folders must be named exactly `macos_armv8` / `macos_x86_64`.
+- **The Mac publish profiles need `compiler.cppstd=20`**, like `build-scripts/profile_mac*`.
+  `export-pkg` resolves the recipe's runtime requirements (topaz-ffmpeg and its videoai
+  runtime) without a lockfile. With cppstd 17, videoai's binary resolves with an extra `ms-gsl`
+  dependency, and the export fails with `Missing binary: videoai/<version>:<id>`.
+- The recipe has no `compiler` setting, so package ids depend only on os/arch/build_type and are
+  the same in every version: Macos armv8 `a1d69a47…`, Macos x86_64 `d22ed6ad…`, Windows
+  `72325750…`.
+- The recipe revision is a hash of `conanfile.py`. The current recipe is `286e151f…`
+  (`0.41.0-20260923-1`, `0.41.0-20260923+1`). The second machine must export the same hash.
+  `conan export prebuilt/mpv_dll/<version>/conanfile.py --name mpv_dll --version <version>`
+  prints it. Convert a CRLF checkout to LF first; the publish script does the same. Two revisions
+  under one version hide one platform's binaries, which is what happened to `0.41.0-20260923-1`
+  (stray Windows-only `d01d88bc`).
+- If an `export-pkg` fails, the script stops before uploading.
+- The script chmods every file under `prebuilt/mpv_dll` to 644. Undo the resulting mode-only git
+  changes to older versions.
+- A Claude Code skill automates this run-book (`mpv-release`, kept in the team's agent-help
+  skills).
 
 ---
 
@@ -183,9 +248,10 @@ pipenv run python _util/scripts/build_and_publish.py --conan-user '""' --conan-c
 1. **Deps**: if a dependency changed, build (and publish) it from topaz-conan-src as above.
 2. **Build**: `build-scripts/build-win.ps1 -Clean` must end with `LGPL VALIDATION PASSED`.
 3. **Package**: copy `build-win/package-windows-x86_64-slim/*` into
-   `topaz-conan-dev/prebuilt/mpv_dll/<version>/windows_x86_64_2022`. Use a **new** `mpv_dll` version
-   whenever its `conanfile.py` changes: a new recipe revision under an existing version hides that
-   version's already-published (macOS) binaries.
+   `topaz-conan-dev/prebuilt/mpv_dll/<version>/windows_x86_64_2022` (see "Publishing mpv_dll").
+   Use the **same** `conanfile.py` as the version's Mac packages, and check its recipe revision
+   before uploading. Use a **new** `mpv_dll` version whenever `conanfile.py` changes: a new recipe
+   revision under an existing version hides that version's already-published (macOS) binaries.
 4. **Recipe**: keep the `mpv_dll` recipe's Windows `requirements()` / `configure()` in sync with
    `build-scripts/conanfile.py` (same refs, shared options, `tensorrt_rtx=True`). Requirements are
    runtime-only (`headers=False, libs=False, run=True`); consumers link only `mpv.lib`.
@@ -200,8 +266,9 @@ pipenv run python _util/scripts/build_and_publish.py --conan-user '""' --conan-c
    - build the app in a fresh build dir and check: `tutils.dll` imports `mpv-2.dll`; every DLL that
      `mpv-2.dll`, `ass-*.dll` and `libplacebo-*.dll` import is in the app's output folder; a libmpv
      API test (create, `wid`, `vo=gpu-next`, `loadfile`, like `tutils/mpvplayer.cpp`) plays a file.
-6. **Upload** `mpv_dll` (only new package ids), then set the `mpv_dll` timestamp in the app
-   lockfile to the remote's.
+6. **Upload** `mpv_dll` with `run_publish_prebuilt` (see "Publishing mpv_dll"), check
+   `conan list "mpv_dll/<version>#*:*" -r topaz-conan` shows one recipe revision, then set the
+   `mpv_dll` timestamp in the app lockfile to the remote's.
 
 ## Gotchas
 
@@ -395,8 +462,9 @@ bash run_build_and_publish.sh -u "" -c "" -r topaz-conan \
    (`remote_matrix.py freetype/2.13.2-topaz harfbuzz/8.3.0-topaz`).
 2. **Build**: `build-scripts/build-mac.sh --clean` and `--arch x86_64 --clean`, both ending with
    `LGPL VALIDATION PASSED`.
-3. **Package**: copy each slim package into
-   `topaz-conan-dev/prebuilt/mpv_dll/<version>/macos_armv8` / `macos_x86_64`. Use a **new** `mpv_dll`
+3. **Package**: copy each slim package (`cp -a`) into
+   `topaz-conan-dev/prebuilt/mpv_dll/<version>/macos_armv8` / `macos_x86_64` (see "Publishing
+   mpv_dll": both publish profiles must exist and use cppstd 20). Use a **new** `mpv_dll`
    version whenever its `conanfile.py` changes.
 4. **Recipe**: keep the `mpv_dll` recipe in sync with `build-scripts/conanfile.py` (same refs, same
    shared options). Requirements are runtime-only (`headers=False, libs=False, run=True`).
@@ -405,7 +473,9 @@ bash run_build_and_publish.sh -u "" -c "" -r topaz-conan \
    <app>/deploy/lockfiles/conanlock_mac_<arch> --lockfile-partial`, bump `mpv_dll` in
    `deploy/conanfile.py`, update the lockfile, and check that every dylib that `libmpv`, `libass` and
    `libplacebo` import is in the app bundle's frameworks folder.
-6. **Upload** only new package ids, then set the `mpv_dll` timestamp in the app lockfile.
+6. **Upload** with `run_publish_prebuilt.sh` (see "Publishing mpv_dll"), check that the remote
+   has one recipe revision with both Mac package ids, then set the `mpv_dll` timestamp in the app
+   lockfile.
 
 ## Troubleshooting
 
@@ -421,3 +491,7 @@ bash run_build_and_publish.sh -u "" -c "" -r topaz-conan \
   background session has no window server. Run the player from Terminal.app; the libmpv API
   (`vo=null`) test works anywhere.
 - **Stale `subprojects/libplacebo`/`libass`**: delete them; the wraps re-clone the pinned tags.
+- **Publishing: `Missing binary: videoai/...` during `export-pkg`**: the topaz-conan-dev mac
+  profile is not `compiler.cppstd=20` (see "Publishing mpv_dll").
+- **Publishing: only one Mac package uploaded**: `_util/conan/profile_macos_x86_64` is missing,
+  so the script skipped `macos_x86_64` (look for `invalid conan profile name`).
